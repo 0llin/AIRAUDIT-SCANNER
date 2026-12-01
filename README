@@ -1,0 +1,420 @@
+AirAudit — passive wireless audit sensor + report generator
+AirAudit turns the LCDWiki 2.8" ESP32-32E Display (E32R28T /
+
+E32N28T) into a passive wireless security-audit sensor with a live on-device
+
+screen, and turns the capture it produces into a scored HTML + PDF report
+
+with per-finding remediation — for security personnel auditing networks they
+
+own or are explicitly authorized to assess. The design is deliberately simple
+
+and professional: a neutral dark UI on the device screen (white text, single
+
+blue accent, red alerts) and clean, print-friendly reports (severity colors
+
+stay conventional so findings remain readable).
+┌────────────────────────────────┐  USB serial (JSON lines)  ┌───────────────────────┐
+│ firmware/airaudit        │ ────────────────────────► │ companion/airaudit│
+│ E32R28T: passive ESP32 sensor │   (and/or wardrive CSV)   │ rules engine → grade  │
+│ beacons, PMF, TKIP, WEP,      │                           │ → HTML + PDF + json   │
+│ hidden SSIDs, deauth rate,    │                           │ + IoT Watch inventory │
+│ probe leaks, EAPOL/PMKID,     │                           │ + scan-to-scan diffs  │
+│ BLE device catalog,          │                           │ + client probe table  │
+│ + live 2.8" status screen     │                           └───────────────────────┘
+│  (4 touch pages), SD logging,│
+│  audio alerts, dashboard     │
+│ + RGB LED + LiPo battery      │
+└────────────────────────────────┘
+
+Why "passive Blue build"
+The firmware contains no attack modules at all: no deauth attack, no evil
+
+portal, no beacon/BLE spam, no karma — they are not compiled in, so the device
+
+physically cannot perform them. The single exception is the PMKID scan
+
+module (needed to validate weak-PSK exposure on owned networks), which
+
+transmits only when it associates to a named AP you specify — double-gated:
+·	compile-time: ENABLE_PMKID in config.h (set 0 for a client-site build),
+·	runtime: unlock <pin> over serial (default PIN 1234 — change it; it
+
+re-locks on every power cycle).
+Everything else only listens. A device that only listens is dramatically
+
+easier to clear for client sites and to explain to a legal reviewer.
+Target board: LCDWiki 2.8" ESP32-32E Display (E32R28T)
+Facts from the LCDWiki product page:
+·	ESP32-32E module (ESP32-D0WD-V3, 4 MB flash), 2.4 GHz WiFi + BT 4.2 BR/EDR + BLE
+·	2.8" ILI9341V TFT, 240×320 (we run it landscape), driven on HSPI:
+CS=IO15, DC=IO2, CLK=IO14, MOSI=IO13, MISO=IO12, RST=EN, backlight=IO21
+·	XPT2046 resistive touch (CLK=IO25, MOSI=IO32, MISO=IO39, CS=IO33, IRQ=IO36) —
+not used by v0.3.0; touch menus are a planned extension
+·	RGB status LED: R=IO22, G=IO16, B=IO17 (common anode, active low)
+·	Battery: 2-pin 1.25 mm connector for a 3.7 V LiPo, with an onboard TP4054
+
+charging circuit (~290 mA actual) and voltage sense on IO34
+·	CH340C USB-serial with auto-download circuit — normal flashing needs no BOOT dance
+·	microSD slot, speaker option — unused by this firmware
+⚠️ IO2 is the LCD data/command line on this board. The old headless-devkit
+
+build used GPIO2 for its LED — that would have fought the display; the LED
+
+moved to the onboard RGB LED (v0.3.0).
+IoT Watch
+The tool also inventories IoT devices in the area, two ways:
+1.	WiFi side — APs are vendor-tagged from the bundled IEEE OUI registry
+
+(companion/airaudit/data/oui.csv, ~40 k MA-L prefixes), and SSIDs are
+
+matched against factory-default / setup-mode fingerprints (ESP_, Sonoff,
+
+Tasmota, Shelly, Tuya, DIRECT-, Roomba, Hik, Ring, Wyze, LIFX, Aqara, Govee,
+
+TRV_, myQ, Ulanzi…).
+2.	BLE side — short passive BLE bursts (3 s every 30 s, active scanning
+
+OFF) build an on-device named device catalog (screen page 1, iot list,
+
+and the dashboard): device name, MAC, coarse vendor label, signal. New
+
+devices are emitted once as type:"ble" observations with a vendor hint;
+
+the companion re-tags everything with the full IEEE registry. Devices with
+
+locally-administered ("randomized") addresses are labeled (randomized).
+
+Since v0.6 each advertisement is also decoded in passing (address type,
+
+device class, Eddystone URL) — see the Tier 1 section below.
+The report gains an IoT device inventory table. Honesty note printed in the
+
+report: it is a presence inventory, not a vulnerability assessment. Rules:
+
+IOT-DEFAULT-CONFIG (high — a device still in setup/default mode) and
+
+BLE-IOT-DEVICES (info — BLE-visible IoT gear summary).
+Single-radio caveat: WiFi, BT Classic and BLE share one 2.4 GHz radio, so
+
+BLE bursts pause WiFi sniffing (~10% airtime at defaults), are skipped while
+
+a Bluetooth terminal client is connected or the dashboard is running, and
+
+the whole BLE path needs hardware validation before field use. S32_BLE_SCAN 0
+
+compiles it out.
+v0.6 Tier 1 — deeper passive BLE analysis
+Every advertisement the bursts already receive is now decoded in passing —
+
+zero extra airtime, still receive-only. Three new fields per device:
+Field	Meaning	Source
+addr	BLE address type: public / static (trackable across sessions & sites) vs rpa / nonres (rotating privacy addresses)	MAC's universal/local bit + top two bits, per the Bluetooth Core Spec random-address layout
+cls	Device class: ibeacon, fastpair, eddystone-url, eddystone, exposure, hid, wearable, apple, google, swift-pair, samsung — exact whitelist matches only, unknown payloads stay unlabeled	well-known Bluetooth company IDs (Apple 0x004C, Google 0x00E6, Microsoft 0x0006, Samsung 0x0075) and SIG 16-bit service UUIDs (HID 0x1812, Heart Rate 0x180D, Fast Pair 0xFE2A, Eddystone 0xFEAA, Exposure Notification 0xFD6F)
+info	Decoded Eddystone-URL (prefix + substitution tables per the Eddystone spec)	service data, UUID 0xFEAA, URL frame 0x10
+
+Where it surfaces: the JSON/SD log line, iot list (CLASS + ADDR columns),
+
+and the dashboard BLE table (class + addr columns). The companion turns it
+
+into findings: BLE-TRACKABLE (low — trackable addresses, randomization
+
+absent), BLE-TRACKER (medium — candidate, not proof: headphones and
+
+wearables share the signatures; the finding says how to confirm), and
+
+BLE-BEACON-URL (info — decoded URL). airaudit diff now also flags BLE
+
+devices whose MAC appears in both sessions (cross-site repeaters —
+
+follow-the-auditor leads; includes your own gear).
+Honesty notes: the classifier only labels exact whitelist matches — no
+
+speculative device names; BLE-TRACKER is a lead for a physical sweep, not
+
+an accusation; and GATT-level auditing (connecting to devices) is Tier 2,
+
+deliberately not implemented, because connecting is transmitting.
+v0.5 on-device tools (the E32R28T hardware finally earns its keep)
+Tool	How	Honest caveat
+Touch screen, 4 pages	Tap the header (next) or footer (previous): 0 status · 1 IoT catalog · 2 clients · 3 channel airtime. page <0-3> works over serial/BT too	Resistive touch needs one-time calibration (S32_TOUCH_* in config.h) — if taps land mirrored, swap X/Y or invert MIN/MAX
+Client tracker (page 2)	Counts client devices from probe requests, remembers up to 3 probed SSIDs each; clients on the console	Wildcard probes count the device but are not JSON-emitted (stream stays compact)
+Channel airtime (page 3)	Per-channel frame counts + strongest RSSI as accent-blue bars	Cumulative per survey; clear resets
+microSD logging	Every serial line is appended to /aa-<id>.jsonl on the card — standalone capture, no laptop	SD writes add a few ms latency per event; sd off if you need clean timing
+Audio alerts	3-tone alarm on deauth flood (repeats every 10 s), low-battery chirp at 3.4 V	Short blocking beeps briefly pause the sniffer; sound off silences
+Battery %	LiPo estimate from the IO34 ADC next to the volts	Rough state-of-charge curve; cells vary. Calibrate S32_BATT_DIVIDER first
+Dashboard	unlock <pin> then dash on → open AP "airaudit", browse http://192.168.4.1	Transmits (PIN-gated like PMKID, never by default). Pauses the survey; BLE bursts skip while it runs. RAM is tight — if it boot-loops, disable S32_BT_SERIAL or S32_BLE_SCAN
+
+Repository layout
+airaudit/
+├── firmware/airaudit/        Arduino-ESP32 firmware (the sensor)
+│   ├── airaudit.cpp         CLI, survey loop, sniffer, BLE bursts,
+│   │                              2.8" screen UI, RGB LED, battery gauge
+│   ├── ieee80211.h                beacon/probe/deauth/EAPOL frame parsing
+│   ├── config.h                   build flags, PIN, thresholds, board pins
+│   └── ../platformio.ini          PlatformIO build + TFT_eSPI pin flags
+├── installer/                      one-click installers (web + CLI) + pack builder
+├── companion/airaudit/       Python 3.9+, stdlib-only report engine
+│   ├── ingest.py iot.py rules.py kb.py report_html.py report_pdf.py
+│   │   diffing.py cli.py pdf_min.py + data/oui.csv
+├── companion/tests/                unit tests (python3 -m unittest)
+├── companion/samples/              sample capture, whitelist, wardrive CSV
+└── docs/FORK_NOTES.md               ESP32-Marauder true-fork route (GPL-3.0)
+
+What it detects (→ what the report says)
+Observation (passive)	Finding	Severity
+Open network	OPEN-NET	critical
+WEP	WEP	critical
+TKIP pairwise cipher	TKIP	high
+WPA2 with PMF off	PMF-OFF	high
+Hidden SSID	HIDDEN-SSID	low
+Vendor-default SSID	DEFAULT-SSID	medium
+Same SSID, multiple BSSIDs	ROGUE-AP-CANDIDATE	medium
+Deauth rate ≥ threshold	DEAUTH-FLOOD	high
+Broadcast probes	PROBE-LEAK	medium
+EAPOL observed	EAPOL-OBSERVED	medium
+PMKID extracted (gated)	PMKID-CAPTURED	high
+BSSID not whitelisted	UNEXPECTED-AP	high
+IoT device in setup mode	IOT-DEFAULT-CONFIG	high
+BLE IoT devices (summary)	BLE-IOT-DEVICES	info
+BLE devices with public/static (trackable) addresses	BLE-TRACKABLE	low
+Fast Pair service data or nameless Apple payload	BLE-TRACKER (candidate, not proof)	medium
+Eddystone URL beacon decoded	BLE-BEACON-URL	info
+
+Scope disclaimer (printed in every report): an RF-surface audit, 2.4 GHz +
+
+BLE only; no AP admin config, 802.1X/RADIUS, 5/6 GHz, or wired assessment.
+
+Quick start — companion (works today, testable without hardware)
+cd companion
+python3 -m unittest tests.test_companion            # 21 tests
+python3 -m airaudit report \
+    --obs samples/capture.jsonl \
+    --wardrive samples/wardrive.csv \
+    --whitelist samples/whitelist.json \
+    --site "HQ demo" \
+    --out myreport
+# → myreport/report.html, report.pdf, findings.json
+
+Diffing two audit runs:
+python3 -m airaudit diff --old oct/findings.json --new nov/findings.json
+
+Quick start — firmware (on your E32R28T)
+Tested board: the LCDWiki 2.8" ESP32-32E Display (E32R28T). The
+
+ELEGOO 2.8" ESP32 display (wiki.elegoo.com) and Elecrow's variant are the
+
+same OEM board — identical E32R28T pin map documented on both vendors' wikis —
+
+so no config change is needed for any of them.
+1. One-time setup
+The board carries a CH340C USB-serial chip. Everything below is about
+
+getting that port visible and usable, then installing PlatformIO.
+Windows 10/11:
+1.	Plug the board in. Windows usually installs the CH340 driver via Windows
+
+Update on first plug-in.
+2.	Device Manager → Ports (COM & LPT) → look for USB-SERIAL CH340
+
+(COMx). Remember that COMx — it is your port for upload and monitor.
+3.	If it is missing: install the official WCH CH341SER.EXE driver, unplug,
+
+replug, check again.
+Linux (Ubuntu/Debian; same ideas on Fedora/Arch):
+1.	The ch341 driver ships in-kernel — nothing to install. Plug in and check:
+ls -l /dev/ttyUSB* → you want something like /dev/ttyUSB0.
+2.	Port permission: your user must be in the dialout group
+
+(sudo usermod -aG dialout $USER, then log out and back in). Without it
+
+you get "Permission denied" on every pio command.
+3.	Ubuntu 22.04+ gotcha — brltty steals the CH340: if the port appears
+
+for a second and vanishes, the braille display daemon is claiming it:
+sudo apt remove brltty (or mask its udev rule), then replug.
+4.	ModemManager can jam flashing: it probes new serial ports with AT
+
+commands. If uploads fail with port-busy errors mid-write, remove it
+
+(sudo apt remove modemmanager) or add a udev rule ignoring ttyUSB for
+
+ModemManager.
+5.	PlatformIO install: on Ubuntu 23.04+/Debian 12 the system Python is
+
+PEP-668-locked, so plain pip install refuses. Use
+pipx install platformio (or a venv, or VS Code's PlatformIO extension —
+
+which sidesteps all of this by managing its own interpreter).
+PlatformIO (either OS): pip install platformio, or pipx install platformio on PEP-668 Linux, or the VS Code PlatformIO extension (same
+
+buttons for the steps below).
+2. Build and flash
+cd firmware
+pio run                                   # first run downloads the toolchain, allow a few minutes
+pio run -t upload                         # build + flash over the USB-C port
+pio device monitor -b 115200              # live serial console
+
+The platform is pinned to espressif32@6.12.0 (Arduino core 2.0.17 /
+
+ESP-IDF 4.4) in platformio.ini. That is deliberate: the firmware's BLE
+
+calls were verified against core 2.0.17, and TFT_eSPI 2.5.43 does not
+
+compile on the newer platform (Arduino core 4.x / IDF 5.x — HSPI_HOST
+
+removed). If you previously built with an unpinned/newer platform, delete
+
+the build cache once (rm -rf firmware/.pio) before building again. The
+
+"TFT_eSPI: TOUCH_CS pin not defined" warning during the build is expected
+
+and harmless — the sketch drives the XPT2046 touch chip itself.
+Useful variants:
+pio run -t upload --upload-port COM5        # Windows: force the port if autodetect picks the wrong one
+pio run -t upload --upload-port /dev/ttyUSB0  # Linux: same idea
+pio run                                   # build only — the cleanest way to report compiler errors
+
+The board's auto-download circuit handles the boot mode itself; the BOOT key
+
+is normally not needed. If the upload stalls at Connecting........_____,
+
+hold the BOOT button next to the USB port until the flasher connects, then
+
+release.
+3. What a healthy boot looks like
+·	Screen: ~1 s splash (AIRAUDIT / "passive wireless audit" / v0.6.0), then
+
+page 1 status: survey state + channel, AP/BLE/client counts, deauth window,
+
+PMKID lock state, battery volts and %.
+·	Serial: the banner airaudit v0.6.0 — passive wireless audit sensor,
+
+followed by JSON observations. BLE lines (v0.6) carry the decoded addr
+
+(public/static/rpa/nonres) and cls (device class) fields.
+·	LED: blue heartbeat = surveying. Page 1 also shows sd:on or sd:--
+
+(no card: harmless, serial-only logging).
+4. First commands to try (over the serial monitor)
+status          # counters, SD state, battery, dash state
+help            # full command list
+iot list        # BLE catalog — fills up after ~30 s (first burst), CLASS + ADDR columns
+site "Home"     # label for the report
+sound off       # if the alarm tones are unwanted at the desk
+
+5. If something looks wrong
+·	Screen white or wrong colors: the display bring-up flags
+
+(USE_HSPI_PORT / inversion / RGB order) are at the bottom of
+platformio.ini with instructions — try them in order.
+·	No COM port: driver (step 1). Upload stalls: BOOT key (step 2).
+·	Compile errors: the firmware is compile-unverified until your first
+
+successful pio run — paste the full compiler output verbatim and it will
+
+be fixed.
+One-click installers (field deployment)
+cd firmware && pio run                                  # build once
+python3 ../installer/build_firmware_pack.py             # make the firmware pack
+cd ../installer/web && python3 -m http.server 8000       # web installer at localhost:8000
+# or: python3 ../installer/install.py                    # offline CLI installer
+
+The web installer uses ESP Web Tools (the same mechanism as the ESP32 Marauder
+
+installer): Chrome/Edge, plug the board in, click Install. Details in
+
+installer/README.md.
+Field workflow
+1.	On the device: site "Client HQ 3F" over serial (or BT), then survey start
+
+(auto-starts at power-on by default).
+2.	Capture the stream: pio device monitor -b 115200 --quiet | tee capture.jsonl,
+
+or pair a phone to Bluetooth device "airaudit" with a serial-terminal
+
+app and log to a file. The screen shows live state either way.
+3.	Walk the floor. RGB LED: blue heartbeat = surveying, solid red = deauth flood.
+4.	survey stop, then on the PC:
+python3 -m airaudit report --obs capture.jsonl --whitelist wl.json --site "Client HQ 3F" --out hq3f
+5.	Deliver report.pdf / report.html; keep findings.json for the next diff.
+Battery power (this board makes it easy)
+The E32R28T has a built-in TP4054 charging circuit — no external charger or
+
+boost converter is needed:
+1.	Get a 3.7 V single-cell LiPo with a 1.25 mm 2-pin (ZH-style) connector.
+Check polarity with a multimeter before plugging in — connector
+
+polarity is not standardized across battery brands.
+2.	Plug into the board's 2-pin battery connector. Charge through the USB-C
+
+port (~290 mA actual charge current; a 1100 mAh pack charges in ≈ 4 h, a
+
+3000 mAh pack in ≈ 10 h). Charging works with the board on or off.
+3.	The screen shows battery voltage. Calibrate it once: compare the
+
+on-screen value with a multimeter reading at the connector and adjust
+S32_BATT_DIVIDER in config.h until they agree.
+Estimated runtime: board draws ≈ 130 mA (display) + ~110–130 mA (ESP32 radio
+
+RX) ≈ 250 mA from the battery → roughly 10 h on a 3000 mAh pack, ~4 h
+
+on 1100 mAh. Measure yours and note it — screens and backlight dimming change
+
+the math.
+LiPo rules: never below 3.0 V, never charge unattended, stop using swollen or
+
+hot cells, verify polarity before every connection.
+Firmware CLI reference
+help               command list            scan          one-shot AP scan
+survey start|stop  passive survey         ap list       AP table
+site <name>        label for report        status        counters, SD, battery, dash state
+wl list|add <mac>  authorized-AP whitelist clear         reset tables
+ble on|off         IoT Watch BLE bursts   about         firmware info
+iot list           named BLE catalog       clients       nearby client table
+sd on|off|status   microSD logging         sound on|off  audio alerts
+page <0-3>         screen page            unlock <pin>/lock  PIN gate (PMKID + dashboard)
+pmkid <ssid>       PMKID capture (owned nets only)        dash on|off   WiFi dashboard (transmits!)
+
+Build toggles (config.h)
+Flag	Default	Effect
+ENABLE_PMKID	1	Compile the double-gated PMKID module; 0 = fully passive
+S32_DISPLAY	1	Onboard 2.8" screen UI; 0 = headless build
+S32_BLE_SCAN	1	IoT Watch BLE bursts; 0 = WiFi-only
+S32_BLE_CATALOG	1	Named on-device BLE catalog (screen page 1, iot list)
+S32_BT_SERIAL	1	Bluetooth bridge ("airaudit"); 0 = compile out
+S32_SD_LOG	1	microSD JSONL logging (sd on/off)
+S32_TOUCH	1	XPT2046 touch paging (bit-banged SPI)
+S32_AUDIO	1	DAC audio alerts (sound on/off)
+S32_DASHBOARD	1	PIN-gated WiFi dashboard (dash on/off)
+S32_CH_STATS	1	Per-channel airtime counters (screen page 3)
+S32_MAX_CLIENTS	24	Client/probe tracker table capacity
+S32_AUTOSTART_SURVEY	1	Survey starts at power-on
+S32_BATT_DIVIDER	2.0	Battery voltage-divider calibration factor
+
+Note: v0.5 uses the huge_app.csv partition (≈3 MB app) — with BT Classic +
+
+BLE + TFT_eSPI + WebServer compiled in, the default 1.3 MB app partition
+
+overflows.
+Legal & license
+·	Use only on networks you own or are explicitly authorized to assess.
+
+Radio law varies by jurisdiction; passive sniffing (WiFi or BLE) may still
+
+be regulated.
+·	Firmware + companion: MIT (clean-room; not derived from ESP32 Marauder).
+
+A true Marauder fork route would be GPL-3.0 — see docs/FORK_NOTES.md.
+·	Test status: companion unit tests pass (15/15) including OUI lookup, IoT/BLE
+
+rules and the v0.5 client-probe section. The firmware — especially the new
+
+v0.5 modules (touch, SD, audio, dashboard, display) — has not been compiled
+
+in this environment (no ESP32 toolchain available here). Build with
+pio run -t upload on real hardware; display bring-up flags are documented
+
+above if the first flash shows a white/garbled screen. Touch and battery
+
+calibration constants in config.h are starting points, not factory values
